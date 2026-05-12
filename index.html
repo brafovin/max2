@@ -1,0 +1,504 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8" />
+<title>Five Nights at Freddy's 2.0</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;background:#000;color:#eee;font-family:Consolas,monospace;overflow:hidden}
+  #hud{position:fixed;top:10px;left:10px;z-index:10;background:rgba(0,0,0,.55);padding:10px 14px;border:1px solid #5a0000;border-radius:6px;font-size:14px;line-height:1.5;pointer-events:none;text-shadow:0 0 4px #f00}
+  #hud b{color:#ff3030}
+  #crosshair{position:fixed;left:50%;top:50%;width:6px;height:6px;margin:-3px 0 0 -3px;background:#fff;border-radius:50%;opacity:.55;z-index:9;pointer-events:none}
+  #overlay{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;background:rgba(0,0,0,.85);z-index:20;text-align:center;padding:30px}
+  #overlay h1{color:#ff2020;font-size:42px;margin:0 0 12px;letter-spacing:4px;text-shadow:0 0 14px #f00}
+  #overlay p{max-width:560px;font-size:15px;line-height:1.6;color:#ccc}
+  #overlay button{margin-top:18px;padding:12px 26px;font-size:16px;background:#5a0000;color:#fff;border:1px solid #ff3030;border-radius:4px;cursor:pointer;letter-spacing:2px}
+  #overlay button:hover{background:#8a0000}
+  #stamina{position:fixed;bottom:18px;left:18px;width:220px;height:10px;background:rgba(255,255,255,.12);border:1px solid #555;z-index:10}
+  #stamina>div{height:100%;background:linear-gradient(90deg,#ff3030,#ffb000);width:100%}
+  #msg{position:fixed;bottom:42px;left:50%;transform:translateX(-50%);background:rgba(0,0,0,.7);padding:8px 16px;border:1px solid #5a0000;border-radius:4px;font-size:14px;color:#ffb;z-index:10;opacity:0;transition:opacity .4s}
+  .key{display:inline-block;border:1px solid #888;border-radius:3px;padding:1px 6px;margin:0 2px;background:#222;color:#fff;font-size:12px}
+</style>
+</head>
+<body>
+<div id="hud">
+  <div>Level: <b id="lvl">1</b> / 9</div>
+  <div>Räume betreten: <b id="rooms">0</b> / 250</div>
+  <div>Räume in diesem Level: <b id="lvlrooms">0</b></div>
+  <div>Animatronics: <b id="enemies">0</b></div>
+</div>
+<div id="crosshair"></div>
+<div id="stamina"><div id="staminaBar"></div></div>
+<div id="msg"></div>
+<div id="overlay">
+  <h1>FIVE NIGHTS AT FREDDY'S 2.0</h1>
+  <p>
+    Renne durch <b>250 Räume</b> in <b>9 Leveln</b>. Finde in jedem Level den <b style="color:#0f0">grünen Ausgang</b>,
+    um aufzusteigen — manche Wände sind <b style="color:#f0f">geheime Durchgänge</b>.
+    Die Animatronics jagen dich. Berühren sie dich, stirbst du.
+    <br><br>
+    <span class="key">W A S D</span> Laufen
+    <span class="key">Shift</span> Sprinten
+    <span class="key">Leertaste</span> Springen
+    <span class="key">Strg</span> / <span class="key">C</span> Ducken
+    <span class="key">Maus</span> Umsehen
+    <span class="key">E</span> Tür/Ausgang nutzen
+  </p>
+  <button id="startBtn">START</button>
+</div>
+
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js" } }
+</script>
+<script type="module">
+import * as THREE from 'three';
+
+// ----------------- Setup -----------------
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x05050a);
+scene.fog = new THREE.Fog(0x05050a, 4, 22);
+
+const camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, 0.05, 200);
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+document.body.appendChild(renderer.domElement);
+addEventListener('resize', ()=>{ camera.aspect=innerWidth/innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth,innerHeight); });
+
+// Lighting
+scene.add(new THREE.AmbientLight(0x202028, 0.6));
+const flash = new THREE.SpotLight(0xfff0c8, 1.4, 14, Math.PI/5, 0.55, 1.2);
+flash.castShadow = false;
+scene.add(flash);
+scene.add(flash.target);
+
+// ----------------- Maze generation -----------------
+const CELL = 4;            // size of a room
+const WALL_H = 3;
+const TOTAL_ROOMS = 250;
+const LEVELS = 9;
+// Distribute 250 rooms across 9 levels (sum = 250)
+const ROOMS_PER_LEVEL = [22,24,26,28,30,30,30,30,30]; // = 250
+
+function rng(seed){ let s=seed>>>0; return ()=>((s=(s*1664525+1013904223)>>>0)/4294967296); }
+
+// generate a maze grid of given roomCount, returns {grid:Set"x,y", doors:Map"x,y"->{N,S,E,W,secret:[]}, exit:[x,y], start:[x,y]}
+function generateLevel(roomCount, seed){
+  const r = rng(seed);
+  const cells = new Set();
+  const order = [];
+  const start = [0,0];
+  cells.add('0,0'); order.push([0,0]);
+  const frontier = [[0,0]];
+  // Grow a connected blob
+  while(cells.size < roomCount){
+    const i = Math.floor(r()*frontier.length);
+    const [cx,cy] = frontier[i];
+    const dirs = [[1,0],[-1,0],[0,1],[0,-1]].sort(()=>r()-0.5);
+    let grew=false;
+    for(const [dx,dy] of dirs){
+      const nx=cx+dx, ny=cy+dy, k=nx+','+ny;
+      if(!cells.has(k)){ cells.add(k); order.push([nx,ny]); frontier.push([nx,ny]); grew=true; break; }
+    }
+    if(!grew) frontier.splice(i,1);
+  }
+  // Build doors: spanning tree first
+  const doors = new Map();
+  for(const k of cells) doors.set(k,{N:false,S:false,E:false,W:false,secret:{N:false,S:false,E:false,W:false}});
+  const visited = new Set(['0,0']);
+  const stack = [[0,0]];
+  while(stack.length){
+    const [cx,cy]=stack[stack.length-1];
+    const opts=[];
+    for(const [dx,dy,d,od] of [[1,0,'E','W'],[-1,0,'W','E'],[0,1,'N','S'],[0,-1,'S','N']]){
+      const k=(cx+dx)+','+(cy+dy);
+      if(cells.has(k)&&!visited.has(k)) opts.push([dx,dy,d,od,k]);
+    }
+    if(!opts.length){ stack.pop(); continue; }
+    const [dx,dy,d,od,k]=opts[Math.floor(r()*opts.length)];
+    doors.get(cx+','+cy)[d]=true;
+    doors.get(k)[od]=true;
+    visited.add(k); stack.push([cx+dx,cy+dy]);
+  }
+  // Add some loop doors + secret passages
+  for(const k of cells){
+    const [cx,cy]=k.split(',').map(Number);
+    for(const [dx,dy,d,od] of [[1,0,'E','W'],[0,1,'N','S']]){
+      const k2=(cx+dx)+','+(cy+dy);
+      if(cells.has(k2) && !doors.get(k)[d]){
+        const roll=r();
+        if(roll<0.15){ doors.get(k)[d]=true; doors.get(k2)[od]=true; }
+        else if(roll<0.22){ // secret passage through wall
+          doors.get(k).secret[d]=true; doors.get(k2).secret[od]=true;
+        }
+      }
+    }
+  }
+  // Exit = farthest room from start (BFS)
+  const dist=new Map([['0,0',0]]);
+  const q=[[0,0]];
+  while(q.length){
+    const [cx,cy]=q.shift(); const k=cx+','+cy; const dd=dist.get(k);
+    for(const [dx,dy,d] of [[1,0,'E'],[-1,0,'W'],[0,1,'N'],[0,-1,'S']]){
+      if(doors.get(k)[d]){
+        const k2=(cx+dx)+','+(cy+dy);
+        if(!dist.has(k2)){ dist.set(k2,dd+1); q.push([cx+dx,cy+dy]); }
+      }
+    }
+  }
+  let exit=[0,0], best=-1;
+  for(const [k,v] of dist){ if(v>best){ best=v; exit=k.split(',').map(Number); } }
+  return {cells, doors, start, exit, order};
+}
+
+// ----------------- World state -----------------
+const world = {
+  level:1,
+  totalRoomsEntered:0,
+  visitedThisLevel:new Set(),
+  walls:[],       // {mesh, box}
+  enemies:[],
+  exitMesh:null,
+  exitCell:null,
+  cells:null,
+  doors:null,
+  dead:false,
+};
+
+const meshGroup = new THREE.Group();
+scene.add(meshGroup);
+
+const WALL_MAT = new THREE.MeshStandardMaterial({color:0x2a1a14, roughness:0.95});
+const SECRET_MAT = new THREE.MeshStandardMaterial({color:0x2a1a14, roughness:0.95, transparent:true, opacity:0.55, emissive:0x330033, emissiveIntensity:0.4});
+const FLOOR_MAT = new THREE.MeshStandardMaterial({color:0x14100c, roughness:1});
+const CEIL_MAT = new THREE.MeshStandardMaterial({color:0x0a0808, roughness:1});
+const EXIT_MAT = new THREE.MeshStandardMaterial({color:0x00ff66, emissive:0x00aa44, emissiveIntensity:1.2});
+
+function clearLevel(){
+  while(meshGroup.children.length) meshGroup.remove(meshGroup.children[0]);
+  world.walls.length=0;
+  world.enemies.length=0;
+  world.exitMesh=null;
+}
+
+function addWall(x,z,w,d,secret=false){
+  const g = new THREE.BoxGeometry(w, WALL_H, d);
+  const m = new THREE.Mesh(g, secret?SECRET_MAT:WALL_MAT);
+  m.position.set(x, WALL_H/2, z);
+  meshGroup.add(m);
+  const box = new THREE.Box3().setFromObject(m);
+  world.walls.push({mesh:m, box, secret});
+}
+
+function buildLevel(level){
+  clearLevel();
+  const data = generateLevel(ROOMS_PER_LEVEL[level-1], 1337+level*101);
+  world.cells = data.cells;
+  world.doors = data.doors;
+  world.exitCell = data.exit;
+  world.visitedThisLevel = new Set();
+
+  // Floor + ceiling — one big plane covering bounding box
+  let minX=Infinity,maxX=-Infinity,minY=Infinity,maxY=-Infinity;
+  for(const k of data.cells){
+    const [x,y]=k.split(',').map(Number);
+    if(x<minX)minX=x; if(x>maxX)maxX=x; if(y<minY)minY=y; if(y>maxY)maxY=y;
+  }
+  // Per-cell floor (only where cells exist) to allow non-rectangular shape
+  for(const k of data.cells){
+    const [cx,cy]=k.split(',').map(Number);
+    const fx=cx*CELL, fz=cy*CELL;
+    const fg=new THREE.PlaneGeometry(CELL,CELL);
+    const fm=new THREE.Mesh(fg,FLOOR_MAT); fm.rotation.x=-Math.PI/2; fm.position.set(fx,0,fz); meshGroup.add(fm);
+    const cm=new THREE.Mesh(fg,CEIL_MAT); cm.rotation.x=Math.PI/2; cm.position.set(fx,WALL_H,fz); meshGroup.add(cm);
+  }
+  // Walls between cells
+  const DOOR_W = 1.6;
+  const half = CELL/2;
+  const wallThick = 0.2;
+  for(const k of data.cells){
+    const [cx,cy]=k.split(',').map(Number);
+    const d = data.doors.get(k);
+    const fx=cx*CELL, fz=cy*CELL;
+    // For each of 4 sides, build wall — split if door
+    // East (+x)
+    const neighborE = data.cells.has((cx+1)+','+cy);
+    if(!neighborE){
+      addWall(fx+half, fz, wallThick, CELL);
+    } else if(d.E){
+      // two segments around door gap
+      const segLen=(CELL-DOOR_W)/2;
+      addWall(fx+half, fz-half+segLen/2, wallThick, segLen);
+      addWall(fx+half, fz+half-segLen/2, wallThick, segLen);
+    } else if(d.secret.E){
+      addWall(fx+half, fz, wallThick, CELL, true);
+    } else {
+      addWall(fx+half, fz, wallThick, CELL);
+    }
+    // North (+z)
+    const neighborN = data.cells.has(cx+','+(cy+1));
+    if(!neighborN){
+      addWall(fx, fz+half, CELL, wallThick);
+    } else if(d.N){
+      const segLen=(CELL-DOOR_W)/2;
+      addWall(fx-half+segLen/2, fz+half, segLen, wallThick);
+      addWall(fx+half-segLen/2, fz+half, segLen, wallThick);
+    } else if(d.secret.N){
+      addWall(fx, fz+half, CELL, wallThick, true);
+    } else {
+      addWall(fx, fz+half, CELL, wallThick);
+    }
+    // West / South only if no neighbor (neighbor would draw it)
+    if(!data.cells.has((cx-1)+','+cy)) addWall(fx-half, fz, wallThick, CELL);
+    if(!data.cells.has(cx+','+(cy-1))) addWall(fx, fz-half, CELL, wallThick);
+  }
+  // Exit marker
+  const ex = data.exit[0]*CELL, ez = data.exit[1]*CELL;
+  const exitGeo = new THREE.BoxGeometry(1.2, 2.2, 0.25);
+  const exitMesh = new THREE.Mesh(exitGeo, EXIT_MAT);
+  exitMesh.position.set(ex, 1.1, ez);
+  meshGroup.add(exitMesh);
+  const exitLight = new THREE.PointLight(0x00ff66, 1.6, 8);
+  exitLight.position.set(ex,1.5,ez); meshGroup.add(exitLight);
+  world.exitMesh = exitMesh;
+
+  // Enemies — more per level
+  const enemyCount = Math.min(2 + level, 9);
+  const cellList = [...data.cells].map(k=>k.split(',').map(Number));
+  for(let i=0;i<enemyCount;i++){
+    // Pick a cell far from start
+    let c, tries=0;
+    do{ c = cellList[Math.floor(Math.random()*cellList.length)]; tries++; }
+    while((Math.abs(c[0])+Math.abs(c[1])<3) && tries<30);
+    const en = createEnemy(i);
+    en.mesh.position.set(c[0]*CELL, 0, c[1]*CELL);
+    en.cell=[c[0],c[1]];
+    meshGroup.add(en.mesh);
+    world.enemies.push(en);
+  }
+
+  // Player at start
+  player.pos.set(0, 1.6, 0);
+  player.vy=0; player.onGround=true;
+  camera.position.copy(player.pos);
+}
+
+function createEnemy(i){
+  const colors = [0x9a5a2c, 0x6a3aa0, 0xc4a000, 0xdd2030, 0x30aabb, 0xa030a0, 0xeeee30, 0x40c040, 0xffffff];
+  const c = colors[i%colors.length];
+  const g = new THREE.Group();
+  const body = new THREE.Mesh(new THREE.BoxGeometry(0.7,1.4,0.5), new THREE.MeshStandardMaterial({color:c,roughness:0.7,emissive:c,emissiveIntensity:0.15}));
+  body.position.y=0.7; g.add(body);
+  const head = new THREE.Mesh(new THREE.BoxGeometry(0.55,0.55,0.55), new THREE.MeshStandardMaterial({color:c,roughness:0.7}));
+  head.position.y=1.7; g.add(head);
+  const eyeMat=new THREE.MeshStandardMaterial({color:0xff0000,emissive:0xff0000,emissiveIntensity:2});
+  const e1=new THREE.Mesh(new THREE.SphereGeometry(0.06,8,8),eyeMat); e1.position.set(-0.13,1.78,0.28); g.add(e1);
+  const e2=e1.clone(); e2.position.x=0.13; g.add(e2);
+  return {mesh:g, cell:[0,0], speed:1.1+Math.random()*0.4+0.08*world.level, target:new THREE.Vector3()};
+}
+
+// ----------------- Player -----------------
+const player = {
+  pos:new THREE.Vector3(0,1.6,0),
+  vel:new THREE.Vector3(),
+  vy:0,
+  onGround:true,
+  height:1.6,
+  duckHeight:0.9,
+  ducking:false,
+  stamina:1,
+  yaw:0, pitch:0,
+};
+const keys={};
+addEventListener('keydown',e=>{keys[e.code]=true; if(e.code==='Space')e.preventDefault();});
+addEventListener('keyup',e=>{keys[e.code]=false;});
+
+renderer.domElement.addEventListener('click',()=>renderer.domElement.requestPointerLock());
+addEventListener('mousemove',e=>{
+  if(document.pointerLockElement!==renderer.domElement) return;
+  player.yaw -= e.movementX*0.0022;
+  player.pitch -= e.movementY*0.0022;
+  player.pitch = Math.max(-1.3, Math.min(1.3, player.pitch));
+});
+
+function showMsg(txt, ms=2000){
+  const el=document.getElementById('msg');
+  el.textContent=txt; el.style.opacity=1;
+  clearTimeout(showMsg._t);
+  showMsg._t=setTimeout(()=>el.style.opacity=0, ms);
+}
+
+// ----------------- Collision -----------------
+const PLAYER_R = 0.28;
+function collideMove(dx,dz){
+  // X axis
+  player.pos.x += dx;
+  for(const w of world.walls){
+    if(w.secret) continue;
+    const b=w.box;
+    if(player.pos.x+PLAYER_R>b.min.x && player.pos.x-PLAYER_R<b.max.x &&
+       player.pos.z+PLAYER_R>b.min.z && player.pos.z-PLAYER_R<b.max.z &&
+       player.pos.y<b.max.y && player.pos.y+0.1>b.min.y){
+      if(dx>0) player.pos.x=b.min.x-PLAYER_R; else if(dx<0) player.pos.x=b.max.x+PLAYER_R;
+    }
+  }
+  player.pos.z += dz;
+  for(const w of world.walls){
+    if(w.secret) continue;
+    const b=w.box;
+    if(player.pos.x+PLAYER_R>b.min.x && player.pos.x-PLAYER_R<b.max.x &&
+       player.pos.z+PLAYER_R>b.min.z && player.pos.z-PLAYER_R<b.max.z &&
+       player.pos.y<b.max.y && player.pos.y+0.1>b.min.y){
+      if(dz>0) player.pos.z=b.min.z-PLAYER_R; else if(dz<0) player.pos.z=b.max.z+PLAYER_R;
+    }
+  }
+}
+
+// ----------------- Update loop -----------------
+let last=performance.now();
+function tick(now){
+  const dt=Math.min(0.05,(now-last)/1000); last=now;
+  if(!world.dead) update(dt);
+  render();
+  requestAnimationFrame(tick);
+}
+
+function update(dt){
+  // Movement
+  const forward=new THREE.Vector3(-Math.sin(player.yaw),0,-Math.cos(player.yaw));
+  const right=new THREE.Vector3(-forward.z,0,forward.x);
+  let mx=0,mz=0;
+  if(keys['KeyW']){mx+=forward.x;mz+=forward.z;}
+  if(keys['KeyS']){mx-=forward.x;mz-=forward.z;}
+  if(keys['KeyD']){mx+=right.x;mz+=right.z;}
+  if(keys['KeyA']){mx-=right.x;mz-=right.z;}
+  const len=Math.hypot(mx,mz);
+  if(len>0){mx/=len;mz/=len;}
+
+  player.ducking = keys['ControlLeft']||keys['ControlRight']||keys['KeyC'];
+  const sprint = (keys['ShiftLeft']||keys['ShiftRight']) && !player.ducking && player.stamina>0.05 && len>0;
+  let speed = player.ducking? 1.6 : (sprint? 5.4 : 3.2);
+  if(sprint){ player.stamina = Math.max(0, player.stamina - dt*0.35); }
+  else { player.stamina = Math.min(1, player.stamina + dt*0.18); }
+  document.getElementById('staminaBar').style.width=(player.stamina*100)+'%';
+
+  collideMove(mx*speed*dt, mz*speed*dt);
+
+  // Jump / gravity
+  if(keys['Space'] && player.onGround && !player.ducking){ player.vy=4.6; player.onGround=false; }
+  player.vy -= 11*dt;
+  const targetEye = player.ducking? player.duckHeight : player.height;
+  player.pos.y += player.vy*dt;
+  if(player.pos.y < targetEye){ player.pos.y = targetEye; player.vy=0; player.onGround=true; }
+
+  // Camera
+  camera.position.copy(player.pos);
+  camera.rotation.order='YXZ';
+  camera.rotation.y=player.yaw;
+  camera.rotation.x=player.pitch;
+
+  // Flashlight follows camera
+  flash.position.copy(player.pos);
+  const dir=new THREE.Vector3(0,0,-1).applyEuler(camera.rotation);
+  flash.target.position.copy(player.pos).add(dir.multiplyScalar(5));
+
+  // Track room
+  const cx = Math.round(player.pos.x/CELL);
+  const cz = Math.round(player.pos.z/CELL);
+  const key = cx+','+cz;
+  if(world.cells && world.cells.has(key) && !world.visitedThisLevel.has(key)){
+    world.visitedThisLevel.add(key);
+    world.totalRoomsEntered++;
+    updateHUD();
+  }
+
+  // Exit interaction
+  if(world.exitMesh){
+    const ex=world.exitCell[0]*CELL, ez=world.exitCell[1]*CELL;
+    const d=Math.hypot(player.pos.x-ex, player.pos.z-ez);
+    if(d<1.3){
+      if(keys['KeyE']){
+        nextLevel();
+      } else {
+        showMsg("Drücke [E] um in Level "+(world.level+1)+" zu gelangen", 600);
+      }
+    }
+  }
+
+  // Enemies
+  for(const en of world.enemies){
+    const ep=en.mesh.position;
+    const toP=new THREE.Vector3(player.pos.x-ep.x, 0, player.pos.z-ep.z);
+    const dist=toP.length();
+    // Always pursue at this scale (simplified)
+    toP.normalize();
+    const step = en.speed * dt;
+    // Try to move; if blocked, try axis individually
+    const tryX=ep.x+toP.x*step, tryZ=ep.z+toP.z*step;
+    if(!enemyBlocked(tryX, ep.z)) ep.x=tryX;
+    if(!enemyBlocked(ep.x, tryZ)) ep.z=tryZ;
+    en.mesh.rotation.y = Math.atan2(toP.x, toP.z);
+    if(dist<0.55 && Math.abs(ep.y+1 - player.pos.y)<1.6){
+      die();
+    }
+  }
+}
+
+function enemyBlocked(x,z){
+  for(const w of world.walls){
+    if(w.secret) continue;
+    const b=w.box;
+    const r=0.32;
+    if(x+r>b.min.x && x-r<b.max.x && z+r>b.min.z && z-r<b.max.z) return true;
+  }
+  return false;
+}
+
+function die(){
+  world.dead=true;
+  const ov=document.getElementById('overlay');
+  ov.style.display='flex';
+  ov.innerHTML=`<h1>DU BIST GESTORBEN</h1>
+    <p>Du hast es bis <b>Level ${world.level}</b> geschafft und insgesamt <b>${world.totalRoomsEntered}</b> Räume betreten.</p>
+    <button id="restartBtn">NOCHMAL</button>`;
+  document.getElementById('restartBtn').onclick=()=>location.reload();
+  document.exitPointerLock&&document.exitPointerLock();
+}
+
+function nextLevel(){
+  if(world.level>=LEVELS){
+    world.dead=true;
+    const ov=document.getElementById('overlay');
+    ov.style.display='flex';
+    ov.innerHTML=`<h1 style="color:#0f0">DU HAST ÜBERLEBT!</h1>
+      <p>Alle <b>9 Level</b> geschafft. Räume insgesamt: <b>${world.totalRoomsEntered}</b>.</p>
+      <button id="restartBtn">NOCHMAL</button>`;
+    document.getElementById('restartBtn').onclick=()=>location.reload();
+    document.exitPointerLock&&document.exitPointerLock();
+    return;
+  }
+  world.level++;
+  buildLevel(world.level);
+  showMsg("LEVEL "+world.level, 1800);
+  updateHUD();
+}
+
+function updateHUD(){
+  document.getElementById('lvl').textContent=world.level;
+  document.getElementById('rooms').textContent=world.totalRoomsEntered;
+  document.getElementById('lvlrooms').textContent=world.visitedThisLevel.size+' / '+ROOMS_PER_LEVEL[world.level-1];
+  document.getElementById('enemies').textContent=world.enemies.length;
+}
+
+function render(){ renderer.render(scene,camera); }
+
+// ----------------- Start -----------------
+document.getElementById('startBtn').onclick=()=>{
+  document.getElementById('overlay').style.display='none';
+  buildLevel(1);
+  updateHUD();
+  renderer.domElement.requestPointerLock();
+};
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
